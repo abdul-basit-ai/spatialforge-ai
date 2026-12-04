@@ -1,64 +1,73 @@
 # SpatialForge AI
 
-SpatialForge is a browser-based spatial assembly trainer: a Three.js workbench and camera hand tracking guide a technician through a valve assembly, every grab and correction streams to a data platform, and two agents use that data to improve the instructions. An admin approves each change, and the analytics show error rates by instruction version.
+**Turn mechanical assembly instructions into a browser-based lesson with parts you can move, steps you can check, and guidance a manager can revise.**
 
-## Architecture
+> **Problem.** A CAD model shows what fits together. A manual describes the procedure. A technician still has to work out the order, orientation, and tools while handling the parts.
+>
+> **Answer.** SpatialForge Studio turns CAD, reference documents, or a description into an editable scene and procedure. Trainees work through the lesson in 3D or camera AR. The assembly engine checks virtual actions, and a manager can review proposed guidance changes using recorded mistakes.
 
-```
- Browser (Next.js / React, Three.js, MediaPipe hands, speech)
-   │  events, sessions, passports            ▲ briefing + active guidance
-   ▼                                          │
- Aiven Runtime: Next.js standalone server (Dockerfile)
-   ├── /api/events ──────────────► Aiven ClickHouse   spatial_events (append-only, per dag_version)
-   ├── /api/sessions, /passports ► Aiven PostgreSQL   sessions, passports, dag_versions, operator_profiles, agent_proposals
-   ├── PATCH /api/sessions ──────► Aiven Valkey       critic job queue, live session state, coach cache, rate limits
-   │
-   ├── Critic agent  /api/agent/critic   queue job → fixed ClickHouse query tools → operator profile + proposal
-   ├── Admin review  /admin              approve → new dag_versions row (1.0 → 1.1), Coach caches invalidated
-   └── Coach agent   /api/agent/coach    active guidance + operator profile → briefing and step hints (cached)
-```
+[Try a lesson](#try-a-lesson) · [How it works](#how-it-works) · [Evidence](#what-the-repository-demonstrates) · [Services](#enable-persistence-and-coaching)
 
-Placement correctness is deterministic (`src/lib/spatial-engine.ts`, `src/lib/assembly.ts`); agents never decide whether a part is placed correctly. They can only change guidance text (`preWarning`, `hint`, `voiceLine`, `substeps`), and nothing goes live without admin approval.
+## Try a lesson
 
-## Run locally
+Use Node.js 22, matching the [container build](Dockerfile).
 
-```powershell
-npm.cmd install
-npm.cmd run dev
+```bash
+npm ci
+npm run dev
 ```
 
-Open `http://localhost:3000`. With no environment variables the app runs fully in the browser: runs are stored in localStorage, voice uses browser speech, and the built-in instructions (v1.0) are used.
+Open [the linear actuator lesson](http://localhost:3000/train/linear-actuator), enter a device-local name, and choose **3D**. Follow the step panel and use the correction when a placement is out of order or misaligned. [The training gallery](http://localhost:3000/train) also includes a pneumatic valve, pneumatic cylinder, centrifugal pump, and planetary gearbox. The built-in lessons and browser speech are available without cloud credentials.
 
-- **Precision tray:** four shapes, any order. Each shape is accepted only by its matching target.
-- **Small valve assembly:** O-ring, spool, gland nut, and actuator cap are all pickable, but placement needs the matching target, the prerequisite chain, and the required rotation.
-- **Pneumatic control valve:** eight parts with a protected core sequence.
+To see the authoring side, open [Studio](http://localhost:3000/studio) and choose **Try the sample**. Studio loads a repository-provided [CAx-IF AS1 bracket assembly](public/samples/README.md) with 18 solids. Inspect the part preview, build a draft, and open it in the scenario editor. Publication requires a valid scenario and admin access.
 
-The workbench supports mouse and touch: select a part, rotate it if needed, and release it over its target. Camera AR uses the same rules with a pinch gesture. Wrong targets, missing prerequisites, and wrong rotations turn the target amber and the co-pilot gives a spoken and captioned correction.
+## How it works
 
-## Data services and agents
+```mermaid
+flowchart LR
+    A["CAD and meshes<br/>PDFs, photos or a prompt"] --> B["Studio<br/>Import, compile and review a draft"]
+    B --> C["Editor<br/>Validate and publish a version"]
+    C --> D["Trainer<br/>3D workbench or AR"]
+    D --> E["Assembly engine<br/>Step order, pose and tool checks"]
+    E --> F["Run events<br/>Corrections and progress by version"]
+    F --> G["Critic proposal<br/>Manager reviews the evidence"]
+    G --> C
 
-1. Copy `.env.example` to `.env.local` and fill in the Aiven service URIs (`DATABASE_URL`, `CLICKHOUSE_URL`/`CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD`, `VALKEY_URL`), the project CA (`AIVEN_CA_CERT`, PEM text or a path to `ca.pem`), an `ADMIN_TOKEN`, and optionally `OPENROUTER_API_KEY` and ElevenLabs. For local stand-ins, `docker compose up -d` starts PostgreSQL, ClickHouse, and Valkey on ports 55432, 58123, and 56379 (URLs are in `.env.example`).
-2. `npm run db:migrate` applies `db/postgres.sql` and `db/clickhouse.sql` (idempotent).
-3. `npm run db:seed` writes 30 simulated runs across 10 operators with realistic habits (six operators tend to grab the gland nut before the spool, four fit the cap at the wrong rotation), so the Critic has history to learn from.
-4. `GET /api/health` reports each service as `ok`, `down`, or `unconfigured`.
+    classDef source fill:#193b3c,stroke:#8fd4aa,color:#effaf2
+    classDef lesson fill:#23634c,stroke:#8ed499,color:#f4fff5
+    classDef review fill:#3b4e24,stroke:#cce280,color:#fbffe8
+    class A,F source
+    class B,C,D,E lesson
+    class G review
+```
 
-**Critic** (`POST /api/agent/critic`, admin token). Completing a run (`PATCH /api/sessions`) queues a job in Valkey. The Critic pops it and runs fixed, parameterized ClickHouse tools: `operatorMistakes`, `stepErrorRates`, `commonWrongOrder`, `hesitationByStep`, and `versionComparison`. The model chooses which extra tools to call but never writes SQL. The Critic updates the operator's profile in PostgreSQL. When a pattern reaches at least 30% of completed runs and at least 5 runs on the active version, it writes an `agent_proposals` row with the evidence numbers and a guidance change. With `OPENROUTER_API_KEY` set, the pinned model `z-ai/glm-5.3-flash` (no provider fallbacks) writes the rationale and text, and its JSON is validated with zod. Without a key, or when the output is invalid, deterministic rules write the proposal from the same numbers. Each proposal is marked `llm` or `rules`.
+| Stage | What the code does | Evidence |
+| --- | --- | --- |
+| **Import and compile** | Parses STEP, IGES, and BREP in a browser worker and accepts STL, OBJ, and GLB meshes. CAD-based drafts can use inferred placement order without a model key. With OpenAI configured, the compiler can also use PDF text, images, and prompt input. Parametric geometry derived from documents or prompts carries an approximation flag. | [Import policy](src/lib/forge/import/policy.ts) · [Compiler](src/lib/forge/compiler/index.ts) |
+| **Edit and publish** | Lets an author edit parts, poses, instructions, and step dependencies. The publish route requires admin access and blocks unresolved validation errors before creating a published version. | [Scenario editor](src/components/forge/editor/ScenarioEditor.tsx) · [Publish route](src/app/api/forge/scenarios/%5Bid%5D/publish/route.ts) |
+| **Train** | The engine checks virtual placement, orientation, prerequisites, and blocked insertion. The procedure can ask for typed tool, torque, adjustment, or checklist evidence. Camera training uses virtual parts. The separate AR Assist mode can send a requested frame or photo to the configured vision model for an advisory check. | [Engine](src/lib/forge/engine.ts) · [AR training](src/components/forge/ar/ARTrainer.tsx) · [AR Assist](src/components/forge/ar/ARAssist.tsx) |
+| **Review and improve** | With data services configured, the Critic aggregates recorded step errors, proposes a wording change, and waits for manager approval. Approved guidance becomes a new version, which lets the analytics compare correction rates across versions. | [Critic](src/lib/agent/critic-forge.ts) · [Version comparison chart](src/app/admin/StruggleChart.tsx) |
 
-**Admin review** (`/admin`). Enter the `ADMIN_TOKEN` (kept in sessionStorage; the server checks it). From there you can **Run critic**, read each proposal's rationale, evidence, and current-versus-proposed diff, and approve or reject it. Approving creates the next instruction version, makes it the scenario's single active version, and clears the Coach caches in Valkey. The **Version impact** chart shows, for each step, the share of runs with a correction under each version.
+## What the repository demonstrates
 
-**Coach** (`GET /api/agent/coach?operator=7&scenario=valve`). At session start the training page loads the active guidance (`GET /api/guidance`, no LLM, so the run's version never waits on the model) and then a short personal briefing, for example: "Last time you picked the Gland nut before the Spool. The Spool goes in first." It speaks and captions the briefing, uses the version's hints and pre-warnings in place of the built-in text, and stamps every event with that `dagVersion`. Briefings are cached in Valkey per operator, scenario, and version. Without data or an LLM it falls back to rules or the default text.
+![Camera AR screenshot showing the virtual valve parts dock, spool target, and hand-tracking status](Screenshot%202026-10-18%20131810.png)
 
-### Demo flow
+*The repository's earlier four-part valve exercise at the root route. It shows the screen-locked Camera AR overlay with the spool selected.*
 
-1. Migrate and seed, then open `/admin`, choose **Small valve assembly**, enter the admin token, and press **Run critic**. A proposal appears, for example: "12 of 25 valve runs (48%) on v1.0 picked the Gland nut before fitting the Spool…"
-2. Approve it. The version changes to v1.1.
-3. On `/`, choose operator 1 and the valve scenario. The briefing now includes the v1.1 pre-warning, and the spool step shows it.
-4. Complete runs. The version impact chart shows separate bars for v1.0 and v1.1.
+| Evidence | Scope |
+| --- | --- |
+| **Five built-in lessons** | The [scenario definitions](src/lib/forge/samples/) ship with the trainer and supply an immediate local exercise. |
+| **38 deterministic engine tests** | The [checked-in suite](tests/forge/engine.test.ts) covers built-in completion paths, orientation symmetry, keyed connections, obstructed insertion, tools, entered torque, and inspection checklist inputs. Run it with `npm test`. |
+| **Manager review demo** | The [seed script](scripts/seed.ts) creates simulated run history for exercising the Critic and approval workflow. Correction rates from these seeded runs describe the demo data. |
 
-## Try Camera AR on iPhone
+Camera training can use WebXR hit testing on supported browsers, with a screen-locked camera fallback. Test on a browser and device that support the desired mode in a secure context. Vision checks are advisory and depend on what the image shows. Physical torque, hidden assembly state, and industrial safety require appropriate measurement and review.
 
-Safari needs HTTPS for camera access, either through the deployed Aiven Runtime URL or through an HTTPS tunnel to `npm.cmd run dev`. Choose **Camera AR**, keep one hand visible, pinch a shape in the parts dock, move it to its target, and open your fingers to release. If gesture tracking is difficult, tap a part in the list and then tap its target. Camera frames and hand landmarks stay in the browser. The camera view is a screen-locked overlay, not room-anchored AR, and it does not inspect physical parts.
+## Enable persistence and coaching
 
-## Deployment and limitations
+The service-backed workflow uses PostgreSQL for scenarios, assets, people, and versioned guidance, ClickHouse for run events, and Valkey for session state, caching, and the Critic queue. With PostgreSQL unconfigured, Studio keeps its uploaded files and saved drafts in server-process memory for the local session.
 
-`DEPLOY.md` covers the container build (`output: "standalone"`, multi-stage Node 22 `Dockerfile`) and the secrets to set in the Runtime. The deployment steps have not been verified against Aiven Runtime from this repository; confirm them against Aiven's current documentation. The admin token is one shared secret (demo-grade). Operator identity is a self-declared digit. Physical-part inspection, PDF-to-spatial compilation, and room anchoring are future work.
+- Copy [the sample environment file](.env.example) to `.env.local`. For local stand-ins, run `docker compose up -d` and configure the service URLs for those containers. Set `ADMIN_TOKEN` for the shared-token review flow.
+- Run `npm run db:migrate` to apply the PostgreSQL and ClickHouse schema. Run `npm run db:seed` if you want the simulated legacy valve history. Check configured connections at `/api/health`.
+- Set `OPENAI_API_KEY` for Forge's model-assisted authoring and requested vision checks. Set ElevenLabs credentials for generated voice. Browser speech is the voice fallback. See [deployment notes](DEPLOY.md) and [the Forge scenario contract](docs/FORGE_CONTRACT.md).
+
+The [hackathon submission](SUBMISSION.md) records the historical tunnel demo and proposed pilot. Aiven Runtime was the intended host. The checked-in pilot plan sets evaluation goals, with results to be measured with real cohorts.
