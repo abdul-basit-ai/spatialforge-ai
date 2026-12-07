@@ -1,12 +1,20 @@
+<div align="center">
+
 # SpatialForge AI
 
 **Turn mechanical assembly instructions into a browser-based lesson with parts you can move, steps you can check, and guidance a manager can revise.**
+
+</div>
 
 > **Problem.** A CAD model shows what fits together. A manual describes the procedure. A technician still has to work out the order, orientation, and tools while handling the parts.
 >
 > **Answer.** SpatialForge Studio turns CAD, reference documents, or a description into an editable scene and procedure. Trainees work through the lesson in 3D or camera AR. The assembly engine checks virtual actions, and a manager can review proposed guidance changes using recorded mistakes.
 
+<div align="center">
+
 [Try a lesson](#try-a-lesson) · [How it works](#how-it-works) · [Evidence](#what-the-repository-demonstrates) · [Services](#enable-persistence-and-coaching)
+
+</div>
 
 ## Try a lesson
 
